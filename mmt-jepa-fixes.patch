@@ -1,0 +1,279 @@
+From 52d1e6ca738996626d2ce3c0aa9ea924bb8e3929 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 10:02:33 +0000
+Subject: [PATCH] Fix translation direction, decoder positions, BOS/EOS and
+ padding masks
+
+- Predictor: separate source/target language and modality embeddings
+- Text decoder: add positional encoding to decoder inputs
+- Dataset and inference: wrap token ids in BOS/EOS; stop at EOS
+- Pass padding masks to predictor and decoders
+
+Checkpoints from before this change are incompatible; retrain.
+---
+ dataset.py       | 16 ++++++++++++----
+ decoder.py       | 22 +++++++++++++---------
+ inference.py     |  9 ++++++---
+ model.py         | 22 ++++++++++++++--------
+ train_decoder.py | 17 +++++++++--------
+ 5 files changed, 54 insertions(+), 32 deletions(-)
+
+diff --git a/dataset.py b/dataset.py
+index 7d7abe7..c3da8cf 100644
+--- a/dataset.py
++++ b/dataset.py
+@@ -48,6 +48,11 @@ TEXT, AUDIO = 0, 1
+ PAD = 0
+ 
+ 
++def _encode(tok, text: str, max_len: int) -> list[int]:
++    """Token ids wrapped in BOS/EOS, at most max_len long."""
++    return [tok.bos_id(), *tok.encode(text)[: max_len - 2], tok.eos_id()]
++
++
+ def _mel_width_to_stem_steps(T: int) -> int:
+     """
+     Time bins in mel (n_mels, T) → sequence length after AudioStem (conv×2 + AvgPool1d 2).
+@@ -164,7 +169,7 @@ class _LibriSpeech(Dataset):
+         mel = make_mel(audio, sr, self.cfg)
+         if mel is None:
+             return None
+-        ids = self.tok.encode(row["text"])[:self.max_txt]
++        ids = _encode(self.tok, row["text"], self.max_txt)
+         return {"mel": mel, "ids": torch.tensor(ids, dtype=torch.long), "lang": ENG}
+ 
+ 
+@@ -237,7 +242,7 @@ class _TwiAudio(Dataset):
+         mel = make_mel(audio, sr, self.cfg)
+         if mel is None:
+             return None
+-        ids = self.tok.encode(rec["text"])[:self.max_txt]
++        ids = _encode(self.tok, rec["text"], self.max_txt)
+         if not ids:
+             return None
+         return {"mel": mel, "ids": torch.tensor(ids, dtype=torch.long), "lang": TWI}
+@@ -376,8 +381,8 @@ class ObjB(Dataset):
+         else:
+             ctx, tgt, sl, tl = eng, twi, ENG, TWI
+         return {
+-            "ctx_ids":  torch.tensor(self.tok.encode(ctx)[:self.max_txt], dtype=torch.long),
+-            "tgt_ids":  torch.tensor(self.tok.encode(tgt)[:self.max_txt], dtype=torch.long),
++            "ctx_ids":  torch.tensor(_encode(self.tok, ctx, self.max_txt), dtype=torch.long),
++            "tgt_ids":  torch.tensor(_encode(self.tok, tgt, self.max_txt), dtype=torch.long),
+             "src_lang": sl,
+             "tgt_lang": tl,
+             "src_mod":  TEXT,
+@@ -551,6 +556,9 @@ def _collate_text_audio(batch):
+ if __name__ == "__main__":
+ 
+     class _Tok:
++        def bos_id(self): return 2
++        def eos_id(self): return 3
++
+         def encode(self, text: str) -> list[int]:
+             return [ord(c) % 20_000 for c in text[:64]]
+ 
+diff --git a/decoder.py b/decoder.py
+index f29dc42..d806c68 100644
+--- a/decoder.py
++++ b/decoder.py
+@@ -77,6 +77,7 @@ class TextDecoder(nn.Module):
+         z_hat: Tensor,          # (B, S, d_model) — encoder memory
+         out_mod: Tensor,        # (B,) int
+         out_lang: Tensor,       # (B,) int
++        memory_mask: Tensor | None = None,  # (B, S) bool
+     ) -> Tensor:                # (B, L, vocab_size) logits
+         L = tgt_text_emb.size(1)
+         causal_mask = nn.Transformer.generate_square_subsequent_mask(
+@@ -85,7 +86,8 @@ class TextDecoder(nn.Module):
+         lang = self.to_lang(out_lang).unsqueeze(1)
+         mod  = self.to_mod(out_mod).unsqueeze(1)
+         tgt  = lang + mod + tgt_text_emb               # (B, L, d_model)
+-        out  = self.decoder(tgt, z_hat, tgt_mask=causal_mask)  # (B, L, d_model)
++        out  = self.decoder(tgt, z_hat, tgt_mask=causal_mask,
++                           memory_key_padding_mask=memory_mask)  # (B, L, d_model)
+         return self.lm_head(out)                        # (B, L, vocab_size)
+ 
+ 
+@@ -112,12 +114,13 @@ class AudioDecoder(nn.Module):
+         self.to_mel = nn.Conv1d(cfg.dec_dim, cfg.n_mels, kernel_size=1)
+ 
+     def forward(
+-        self, z_hat: Tensor, out_lang: Tensor | None, target_len: int | None = None
++        self, z_hat: Tensor, out_lang: Tensor | None, target_len: int | None = None,
++        pad_mask: Tensor | None = None,
+     ) -> Tensor:
+         if out_lang is not None:
+             z_hat = self.to_lang(out_lang).unsqueeze(1) + z_hat  # (B, T, d_model)
+ 
+-        x = self.decoder(z_hat)  # (B, T, d_model)
++        x = self.decoder(z_hat, src_key_padding_mask=pad_mask)  # (B, T, d_model)
+         x = self.upsample(x.transpose(1, 2))  # (B, d_model, ~2T)
+         mel = self.to_mel(x)  # (B, n_mels, ~2T)
+ 
+@@ -176,8 +179,9 @@ class Decoder(nn.Module):
+         src_mod: Tensor,    # (B,) int
+         tgt_lang: Tensor,   # (B,) int
+         tgt_mod: Tensor,    # (B,) int
++        pad_mask: Tensor | None = None,
+     ) -> Tensor:
+-        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod)
++        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod, pad_mask)
+         return z_seq
+ 
+     def forward(
+@@ -192,7 +196,7 @@ class Decoder(nn.Module):
+         tgt_text_ids: Tensor | None = None,  # (B, L) — target text ids (decoder input)
+     ) -> Tensor:
+         z_ctx = self.encode(text_ids, audio_mel, pad_mask)
+-        z_hat = self.predict(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod)
++        z_hat = self.predict(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod, pad_mask)
+ 
+         tgt_mod_id = (
+             int(tgt_mod[0].item()) if isinstance(tgt_mod, Tensor) else int(tgt_mod)
+@@ -204,15 +208,15 @@ class Decoder(nn.Module):
+             # Shift right for teacher forcing during training: feed ids[:-1], predict ids[1:]
+             # In inference (eval mode), feed the full sequence to get the next token prediction
+             if self.training:
+-                tgt_in = self.text_stem(tgt_text_ids[:, :-1])          # (B, L-1, d_model)
++                tgt_in = self.pe(self.text_stem(tgt_text_ids[:, :-1]))  # (B, L-1, d_model)
+             else:
+-                tgt_in = self.text_stem(tgt_text_ids)                  # (B, L, d_model)
++                tgt_in = self.pe(self.text_stem(tgt_text_ids))          # (B, L, d_model)
+ 
+-            return self.text_decoder(tgt_in, z_hat, tgt_mod, tgt_lang)  # (B, L, vocab_size)
++            return self.text_decoder(tgt_in, z_hat, tgt_mod, tgt_lang, pad_mask)  # (B, L, vocab_size)
+ 
+         if tgt_mod_id == 1:
+             target_len = audio_mel.size(-1) if audio_mel is not None else None
+-            return self.audio_decoder(z_hat, tgt_lang, target_len=target_len)
++            return self.audio_decoder(z_hat, tgt_lang, target_len=target_len, pad_mask=pad_mask)
+ 
+         raise ValueError(f"Unsupported target modality id: {tgt_mod_id}")
+ 
+diff --git a/inference.py b/inference.py
+index a0c3491..88bc229 100644
+--- a/inference.py
++++ b/inference.py
+@@ -47,13 +47,13 @@ source = "The president of Ghana is a very strong man."
+     tgt_mod="text",
+ )
+ 
+-text_ids = sp.Encode(source)
++text_ids = [sp.bos_id(), *sp.Encode(source), sp.eos_id()]
+ text_ids = torch.tensor(text_ids, dtype=torch.long, device=device).unsqueeze(0)
+ print(text_ids.shape)
+ # start with <s>
+ bos_id = sp.bos_id()
+ tgt_text_ids = torch.tensor([bos_id], dtype=torch.long, device=device).unsqueeze(0)
+-for i in range(10):
++for i in range(100):
+     text_pred = model.forward(
+         src_lang=src_lang,
+         src_mod=src_mod,
+@@ -64,4 +64,7 @@ for i in range(10):
+     )
+     next_token = text_pred.argmax(dim=-1)[:, -1]
+     tgt_text_ids = torch.cat([tgt_text_ids, next_token.unsqueeze(0)], dim=1)
+-    print(sp.Decode(tgt_text_ids.squeeze(0).tolist()))
+\ No newline at end of file
++    if next_token.item() == sp.eos_id():
++        break
++
++print(sp.Decode(tgt_text_ids.squeeze(0).tolist()))
+\ No newline at end of file
+diff --git a/model.py b/model.py
+index 1956bed..ccad552 100644
+--- a/model.py
++++ b/model.py
+@@ -102,8 +102,10 @@ class Predictor(nn.Module):
+         super().__init__()
+         pd = cfg.pred_dim
+ 
+-        self.lang_emb = nn.Embedding(cfg.n_langs, pd)
+-        self.mod_emb  = nn.Embedding(cfg.n_mods,  pd)
++        self.src_lang_emb = nn.Embedding(cfg.n_langs, pd)
++        self.src_mod_emb  = nn.Embedding(cfg.n_mods,  pd)
++        self.tgt_lang_emb = nn.Embedding(cfg.n_langs, pd)
++        self.tgt_mod_emb  = nn.Embedding(cfg.n_mods,  pd)
+ 
+         self.proj_in  = nn.Linear(cfg.d_model, pd)
+ 
+@@ -130,16 +132,20 @@ class Predictor(nn.Module):
+         src_mod:  Tensor,   # (B,) int
+         tgt_lang: Tensor,   # (B,) int
+         tgt_mod:  Tensor,   # (B,) int
++        pad_mask: Tensor | None = None,  # (B, T) bool, True where padded
+     ) -> Tensor:
+         cond = (
+-            self.lang_emb(src_lang)
+-            + self.mod_emb(src_mod)
+-            + self.lang_emb(tgt_lang)
+-            + self.mod_emb(tgt_mod)
++            self.src_lang_emb(src_lang)
++            + self.src_mod_emb(src_mod)
++            + self.tgt_lang_emb(tgt_lang)
++            + self.tgt_mod_emb(tgt_mod)
+         ).unsqueeze(1)                                          # (B, 1, pd)
+ 
+         x = torch.cat([cond, self.proj_in(z_ctx)], dim=1)     # (B, T+1, pd)
+-        x = self.encoder(x)
++        if pad_mask is not None:
++            # the condition token is never padding
++            pad_mask = torch.cat([pad_mask.new_zeros(pad_mask.size(0), 1), pad_mask], dim=1)
++        x = self.encoder(x, src_key_padding_mask=pad_mask)
+         return self.proj_out(x[:, 1:, :]).contiguous()         # (B, T, d_model)
+ 
+ 
+@@ -203,7 +209,7 @@ class MMT_JEPA(nn.Module):
+         z_ctx = self.encode(ctx_text, ctx_audio, ctx_pad_mask)
+         z_ctx_raw = self._pool(z_ctx, ctx_pad_mask)
+ 
+-        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod)
++        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod, ctx_pad_mask)
+         z_hat = self._pool(z_seq, ctx_pad_mask)
+ 
+         z_full = self.encode(tgt_text, tgt_audio, tgt_pad_mask)
+diff --git a/train_decoder.py b/train_decoder.py
+index cbda63b..e7203af 100644
+--- a/train_decoder.py
++++ b/train_decoder.py
+@@ -76,26 +76,27 @@ def forward_obj(
+         # ObjA: audio -> text  (teacher-forced CE)
+         with enc_cm:
+             z_ctx = model.encode(audio_mel=b["ctx_audio"], pad_mask=b["ctx_pad_mask"])
+-            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"])
+-            tgt_in = model.text_stem(b["tgt_text"][:, :-1])
+-        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"])
++            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"], b["ctx_pad_mask"])
++            tgt_in = model.pe(model.text_stem(b["tgt_text"][:, :-1]))
++        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"], b["ctx_pad_mask"])
+         return text_ce_loss(logits, b["tgt_text"])
+ 
+     if obj == "B":
+         # ObjB: text -> text  (teacher-forced CE)
+         with enc_cm:
+             z_ctx = model.encode(text_ids=b["ctx_text"], pad_mask=b["ctx_pad_mask"])
+-            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"])
+-            tgt_in = model.text_stem(b["tgt_text"][:, :-1])
+-        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"])
++            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"], b["ctx_pad_mask"])
++            tgt_in = model.pe(model.text_stem(b["tgt_text"][:, :-1]))
++        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"], b["ctx_pad_mask"])
+         return text_ce_loss(logits, b["tgt_text"])
+ 
+     if obj == "C":
+         # ObjC: text -> audio
+         with enc_cm:
+             z_ctx = model.encode(text_ids=b["ctx_text"], pad_mask=b["ctx_pad_mask"])
+-            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"])
+-        pred = model.audio_decoder(z_hat, b["tgt_lang"], target_len=b["tgt_audio"].size(-1))
++            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"], b["ctx_pad_mask"])
++        pred = model.audio_decoder(z_hat, b["tgt_lang"], target_len=b["tgt_audio"].size(-1),
++                                   pad_mask=b["ctx_pad_mask"])
+         return mel_reconstruction_loss(pred, b["tgt_audio"])
+ 
+     raise ValueError(f"Unknown objective: {obj!r}")
+-- 
+2.43.0
+
