@@ -102,8 +102,10 @@ class Predictor(nn.Module):
         super().__init__()
         pd = cfg.pred_dim
 
-        self.lang_emb = nn.Embedding(cfg.n_langs, pd)
-        self.mod_emb  = nn.Embedding(cfg.n_mods,  pd)
+        self.src_lang_emb = nn.Embedding(cfg.n_langs, pd)
+        self.src_mod_emb  = nn.Embedding(cfg.n_mods,  pd)
+        self.tgt_lang_emb = nn.Embedding(cfg.n_langs, pd)
+        self.tgt_mod_emb  = nn.Embedding(cfg.n_mods,  pd)
 
         self.proj_in  = nn.Linear(cfg.d_model, pd)
 
@@ -130,16 +132,20 @@ class Predictor(nn.Module):
         src_mod:  Tensor,   # (B,) int
         tgt_lang: Tensor,   # (B,) int
         tgt_mod:  Tensor,   # (B,) int
+        pad_mask: Tensor | None = None,  # (B, T) bool, True where padded
     ) -> Tensor:
         cond = (
-            self.lang_emb(src_lang)
-            + self.mod_emb(src_mod)
-            + self.lang_emb(tgt_lang)
-            + self.mod_emb(tgt_mod)
+            self.src_lang_emb(src_lang)
+            + self.src_mod_emb(src_mod)
+            + self.tgt_lang_emb(tgt_lang)
+            + self.tgt_mod_emb(tgt_mod)
         ).unsqueeze(1)                                          # (B, 1, pd)
 
         x = torch.cat([cond, self.proj_in(z_ctx)], dim=1)     # (B, T+1, pd)
-        x = self.encoder(x)
+        if pad_mask is not None:
+            # the condition token is never padding
+            pad_mask = torch.cat([pad_mask.new_zeros(pad_mask.size(0), 1), pad_mask], dim=1)
+        x = self.encoder(x, src_key_padding_mask=pad_mask)
         return self.proj_out(x[:, 1:, :]).contiguous()         # (B, T, d_model)
 
 
@@ -203,7 +209,7 @@ class MMT_JEPA(nn.Module):
         z_ctx = self.encode(ctx_text, ctx_audio, ctx_pad_mask)
         z_ctx_raw = self._pool(z_ctx, ctx_pad_mask)
 
-        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod)
+        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod, ctx_pad_mask)
         z_hat = self._pool(z_seq, ctx_pad_mask)
 
         z_full = self.encode(tgt_text, tgt_audio, tgt_pad_mask)
