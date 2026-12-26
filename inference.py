@@ -47,13 +47,13 @@ source = "The president of Ghana is a very strong man."
     tgt_mod="text",
 )
 
-text_ids = sp.Encode(source)
+text_ids = [sp.bos_id(), *sp.Encode(source), sp.eos_id()]
 text_ids = torch.tensor(text_ids, dtype=torch.long, device=device).unsqueeze(0)
 print(text_ids.shape)
 # start with <s>
 bos_id = sp.bos_id()
 tgt_text_ids = torch.tensor([bos_id], dtype=torch.long, device=device).unsqueeze(0)
-for i in range(10):
+for i in range(100):
     text_pred = model.forward(
         src_lang=src_lang,
         src_mod=src_mod,
@@ -64,4 +64,7 @@ for i in range(10):
     )
     next_token = text_pred.argmax(dim=-1)[:, -1]
     tgt_text_ids = torch.cat([tgt_text_ids, next_token.unsqueeze(0)], dim=1)
-    print(sp.Decode(tgt_text_ids.squeeze(0).tolist()))
+    if next_token.item() == sp.eos_id():
+        break
+
+print(sp.Decode(tgt_text_ids.squeeze(0).tolist()))

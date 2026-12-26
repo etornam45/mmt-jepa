@@ -48,6 +48,11 @@ TEXT, AUDIO = 0, 1
 PAD = 0
 
 
+def _encode(tok, text: str, max_len: int) -> list[int]:
+    """Token ids wrapped in BOS/EOS, at most max_len long."""
+    return [tok.bos_id(), *tok.encode(text)[: max_len - 2], tok.eos_id()]
+
+
 def _mel_width_to_stem_steps(T: int) -> int:
     """
     Time bins in mel (n_mels, T) → sequence length after AudioStem (conv×2 + AvgPool1d 2).
@@ -164,7 +169,7 @@ class _LibriSpeech(Dataset):
         mel = make_mel(audio, sr, self.cfg)
         if mel is None:
             return None
-        ids = self.tok.encode(row["text"])[:self.max_txt]
+        ids = _encode(self.tok, row["text"], self.max_txt)
         return {"mel": mel, "ids": torch.tensor(ids, dtype=torch.long), "lang": ENG}
 
 
@@ -237,7 +242,7 @@ class _TwiAudio(Dataset):
         mel = make_mel(audio, sr, self.cfg)
         if mel is None:
             return None
-        ids = self.tok.encode(rec["text"])[:self.max_txt]
+        ids = _encode(self.tok, rec["text"], self.max_txt)
         if not ids:
             return None
         return {"mel": mel, "ids": torch.tensor(ids, dtype=torch.long), "lang": TWI}
@@ -376,8 +381,8 @@ class ObjB(Dataset):
         else:
             ctx, tgt, sl, tl = eng, twi, ENG, TWI
         return {
-            "ctx_ids":  torch.tensor(self.tok.encode(ctx)[:self.max_txt], dtype=torch.long),
-            "tgt_ids":  torch.tensor(self.tok.encode(tgt)[:self.max_txt], dtype=torch.long),
+            "ctx_ids":  torch.tensor(_encode(self.tok, ctx, self.max_txt), dtype=torch.long),
+            "tgt_ids":  torch.tensor(_encode(self.tok, tgt, self.max_txt), dtype=torch.long),
             "src_lang": sl,
             "tgt_lang": tl,
             "src_mod":  TEXT,
@@ -551,6 +556,9 @@ def _collate_text_audio(batch):
 if __name__ == "__main__":
 
     class _Tok:
+        def bos_id(self): return 2
+        def eos_id(self): return 3
+
         def encode(self, text: str) -> list[int]:
             return [ord(c) % 20_000 for c in text[:64]]
 

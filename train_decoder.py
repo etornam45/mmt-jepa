@@ -76,26 +76,27 @@ def forward_obj(
         # ObjA: audio -> text  (teacher-forced CE)
         with enc_cm:
             z_ctx = model.encode(audio_mel=b["ctx_audio"], pad_mask=b["ctx_pad_mask"])
-            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"])
-            tgt_in = model.text_stem(b["tgt_text"][:, :-1])
-        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"])
+            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"], b["ctx_pad_mask"])
+            tgt_in = model.pe(model.text_stem(b["tgt_text"][:, :-1]))
+        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"], b["ctx_pad_mask"])
         return text_ce_loss(logits, b["tgt_text"])
 
     if obj == "B":
         # ObjB: text -> text  (teacher-forced CE)
         with enc_cm:
             z_ctx = model.encode(text_ids=b["ctx_text"], pad_mask=b["ctx_pad_mask"])
-            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"])
-            tgt_in = model.text_stem(b["tgt_text"][:, :-1])
-        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"])
+            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"], b["ctx_pad_mask"])
+            tgt_in = model.pe(model.text_stem(b["tgt_text"][:, :-1]))
+        logits = model.text_decoder(tgt_in, z_hat, b["tgt_mod"], b["tgt_lang"], b["ctx_pad_mask"])
         return text_ce_loss(logits, b["tgt_text"])
 
     if obj == "C":
         # ObjC: text -> audio
         with enc_cm:
             z_ctx = model.encode(text_ids=b["ctx_text"], pad_mask=b["ctx_pad_mask"])
-            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"])
-        pred = model.audio_decoder(z_hat, b["tgt_lang"], target_len=b["tgt_audio"].size(-1))
+            z_hat = model.predict(z_ctx, b["src_lang"], b["src_mod"], b["tgt_lang"], b["tgt_mod"], b["ctx_pad_mask"])
+        pred = model.audio_decoder(z_hat, b["tgt_lang"], target_len=b["tgt_audio"].size(-1),
+                                   pad_mask=b["ctx_pad_mask"])
         return mel_reconstruction_loss(pred, b["tgt_audio"])
 
     raise ValueError(f"Unknown objective: {obj!r}")

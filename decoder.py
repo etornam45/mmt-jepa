@@ -77,6 +77,7 @@ class TextDecoder(nn.Module):
         z_hat: Tensor,          # (B, S, d_model) — encoder memory
         out_mod: Tensor,        # (B,) int
         out_lang: Tensor,       # (B,) int
+        memory_mask: Tensor | None = None,  # (B, S) bool
     ) -> Tensor:                # (B, L, vocab_size) logits
         L = tgt_text_emb.size(1)
         causal_mask = nn.Transformer.generate_square_subsequent_mask(
@@ -85,7 +86,8 @@ class TextDecoder(nn.Module):
         lang = self.to_lang(out_lang).unsqueeze(1)
         mod  = self.to_mod(out_mod).unsqueeze(1)
         tgt  = lang + mod + tgt_text_emb               # (B, L, d_model)
-        out  = self.decoder(tgt, z_hat, tgt_mask=causal_mask)  # (B, L, d_model)
+        out  = self.decoder(tgt, z_hat, tgt_mask=causal_mask,
+                           memory_key_padding_mask=memory_mask)  # (B, L, d_model)
         return self.lm_head(out)                        # (B, L, vocab_size)
 
 
@@ -112,12 +114,13 @@ class AudioDecoder(nn.Module):
         self.to_mel = nn.Conv1d(cfg.dec_dim, cfg.n_mels, kernel_size=1)
 
     def forward(
-        self, z_hat: Tensor, out_lang: Tensor | None, target_len: int | None = None
+        self, z_hat: Tensor, out_lang: Tensor | None, target_len: int | None = None,
+        pad_mask: Tensor | None = None,
     ) -> Tensor:
         if out_lang is not None:
             z_hat = self.to_lang(out_lang).unsqueeze(1) + z_hat  # (B, T, d_model)
 
-        x = self.decoder(z_hat)  # (B, T, d_model)
+        x = self.decoder(z_hat, src_key_padding_mask=pad_mask)  # (B, T, d_model)
         x = self.upsample(x.transpose(1, 2))  # (B, d_model, ~2T)
         mel = self.to_mel(x)  # (B, n_mels, ~2T)
 
@@ -176,8 +179,9 @@ class Decoder(nn.Module):
         src_mod: Tensor,    # (B,) int
         tgt_lang: Tensor,   # (B,) int
         tgt_mod: Tensor,    # (B,) int
+        pad_mask: Tensor | None = None,
     ) -> Tensor:
-        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod)
+        z_seq = self.predictor(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod, pad_mask)
         return z_seq
 
     def forward(
@@ -192,7 +196,7 @@ class Decoder(nn.Module):
         tgt_text_ids: Tensor | None = None,  # (B, L) — target text ids (decoder input)
     ) -> Tensor:
         z_ctx = self.encode(text_ids, audio_mel, pad_mask)
-        z_hat = self.predict(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod)
+        z_hat = self.predict(z_ctx, src_lang, src_mod, tgt_lang, tgt_mod, pad_mask)
 
         tgt_mod_id = (
             int(tgt_mod[0].item()) if isinstance(tgt_mod, Tensor) else int(tgt_mod)
@@ -204,15 +208,15 @@ class Decoder(nn.Module):
             # Shift right for teacher forcing during training: feed ids[:-1], predict ids[1:]
             # In inference (eval mode), feed the full sequence to get the next token prediction
             if self.training:
-                tgt_in = self.text_stem(tgt_text_ids[:, :-1])          # (B, L-1, d_model)
+                tgt_in = self.pe(self.text_stem(tgt_text_ids[:, :-1]))  # (B, L-1, d_model)
             else:
-                tgt_in = self.text_stem(tgt_text_ids)                  # (B, L, d_model)
+                tgt_in = self.pe(self.text_stem(tgt_text_ids))          # (B, L, d_model)
 
-            return self.text_decoder(tgt_in, z_hat, tgt_mod, tgt_lang)  # (B, L, vocab_size)
+            return self.text_decoder(tgt_in, z_hat, tgt_mod, tgt_lang, pad_mask)  # (B, L, vocab_size)
 
         if tgt_mod_id == 1:
             target_len = audio_mel.size(-1) if audio_mel is not None else None
-            return self.audio_decoder(z_hat, tgt_lang, target_len=target_len)
+            return self.audio_decoder(z_hat, tgt_lang, target_len=target_len, pad_mask=pad_mask)
 
         raise ValueError(f"Unsupported target modality id: {tgt_mod_id}")
 
